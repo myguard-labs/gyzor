@@ -90,7 +90,7 @@ environment, then the files in the home directory.
 | `--verbose` | `GYZOR_VERBOSE` | Log what each server says. Errors are always logged. |
 | `--listen` | `GYZOR_LISTEN` | `serve`: address, default `127.0.0.1:8078`. |
 | `--unix` | `GYZOR_UNIX` | `serve`: Unix socket. |
-| `--token` | `GYZOR_TOKEN` | `serve`: shared secret. Required for any address other than loopback. |
+| `--token` | `GYZOR_TOKEN` | `serve`: shared secret. Required for any TCP address other than loopback. |
 | `--max-concurrent` | `GYZOR_MAX_CONCURRENT` | `serve`: requests handled at once. Default the number of CPUs. |
 | `--log-stdout` | `GYZOR_LOG_STDOUT` | `serve`: send informational lines to stdout. Errors and warnings stay on stderr. |
 
@@ -169,8 +169,8 @@ different message.
 | `502` | a server failed; a check then says `unknown`, not `accept` |
 | `503` | too many requests at once |
 
-The token goes in `X-GYZOR-Token` or `Authorization: Bearer`. On loopback you can do
-without one. On any other address gyzor refuses to start, because anyone who can reach
+The token goes in `X-GYZOR-Token` or `Authorization: Bearer`. On loopback or a Unix
+socket you can do without one. On any other address gyzor refuses to start, because anyone who can reach
 `/report` can report your newsletter as spam.
 
 `/report` and `/revoke` are always logged, `/check` only with `--verbose`.
@@ -208,13 +208,15 @@ is not trusted.
 
 ```sh
 go test ./...
-go test -fuzz=FuzzCompute ./pyzor
 
 # generate the reference again and test against a real pyzord (Python 3.14.11)
 pip install --no-deps pyzor==1.1.2
 python3 pyzor/testdata/gen_expected.py
 python3 pyzor/testdata/pyzor_ref.py record
 GYZOR_TEST_PYTHON=python3 go test -run TestLivePyzord -v ./pyzor
+
+# fuzz until you stop it
+go test -fuzz=FuzzCompute ./pyzor
 ```
 
 ## The family
