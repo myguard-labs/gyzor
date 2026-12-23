@@ -11,20 +11,33 @@ jobs:
   test:
     runs-on: [self-hosted, builder02, lxc]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version: "1.26"
-      - uses: actions/setup-python@v5
+          check-latest: true # security fixes in the standard library
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
-          python-version: "3.12"
+          python-version: "3.14.11"
 
-      # The digest parity gate compares gyzor's digest to REAL pyzor's over the
-      # corpus, so install pyzor and regenerate the expected digests first.
-      - name: generate pyzor reference digests
+      # The tests compare gyzor with digests and packets of the REAL pyzor, which are
+      # committed. Make them again: a difference means that they were edited or left
+      # out of the commit, or that this Python reads mail differently.
+      - name: pyzor reference
         run: |
-          pip install --quiet pyzor
-          python3 pyzor/testdata/gen_expected.py
+          python3 -m venv "$RUNNER_TEMP/pyzor"
+          "$RUNNER_TEMP/pyzor/bin/pip" install --quiet --no-deps pyzor==1.1.2
+          "$RUNNER_TEMP/pyzor/bin/python3" pyzor/testdata/gen_expected.py
+          "$RUNNER_TEMP/pyzor/bin/python3" pyzor/testdata/pyzor_ref.py record
+          (cd pyzor && "$RUNNER_TEMP/pyzor/bin/python3" gen_charsets.py --check)
+          changed=$(git status --porcelain -- pyzor/testdata)
+          if [ -n "$changed" ]; then
+            printf '%s\n' "$changed"
+            git diff -- pyzor/testdata
+            exit 1
+          fi
 
       - name: build
         run: go build ./...
@@ -41,7 +54,9 @@ jobs:
           done
       - name: vet
         run: go vet ./...
-      - name: test (race)
+      - name: test (race, digest parity, live pyzord)
+        env:
+          GYZOR_TEST_PYTHON: ${{ runner.temp }}/pyzor/bin/python3
         run: go test -race ./...
       - name: fuzz (smoke)
         run: go test -run=x -fuzz=FuzzCompute -fuzztime=30s ./pyzor/
@@ -49,23 +64,26 @@ jobs:
   lint:
     runs-on: [self-hosted, builder02, lxc]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version: "1.26"
+          check-latest: true # security fixes in the standard library
       - name: gofmt
         run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
       - name: staticcheck
         run: |
-          go install honnef.co/go/tools/cmd/staticcheck@latest
+          go install honnef.co/go/tools/cmd/staticcheck@v0.8.2
           staticcheck ./...
       - name: gosec
         run: |
-          go install github.com/securego/gosec/v2/cmd/gosec@latest
+          go install github.com/securego/gosec/v2/cmd/gosec@v2.31.0
           gosec ./...
       - name: govulncheck
         run: |
-          go install golang.org/x/vuln/cmd/govulncheck@latest
+          go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
           govulncheck ./...
 
   codeql:
@@ -73,12 +91,15 @@ jobs:
     permissions:
       security-events: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: github/codeql-action/init@v3
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: github/codeql-action/init@107d1bed955603d0450c957e04541fd3660ec063 # v3.39.7
         with:
           languages: go
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version: "1.26"
+          check-latest: true # security fixes in the standard library
       - run: go build ./...
-      - uses: github/codeql-action/analyze@v3
+      - uses: github/codeql-action/analyze@107d1bed955603d0450c957e04541fd3660ec063 # v3.39.7

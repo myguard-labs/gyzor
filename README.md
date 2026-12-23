@@ -36,6 +36,10 @@ _ = c.Report(msg)
 _ = c.Whitelist(msg)
 ```
 
+`pyzor.Open` is `New` with an error for a configuration file it cannot use; with
+`New` every operation fails then. `CheckContext`, `ReportContext`, `WhitelistContext`
+and `PingContext` can be cancelled, and the last three tell what went wrong.
+
 ```sh
 # CLI — exit 0 = listed (spam), 1 = not listed
 gyzor check < message.eml
@@ -82,19 +86,25 @@ homedir file > default):
 |------|-----|---------|
 | `--homedir` | `GYZOR_HOMEDIR` | pyzor home with `servers`/`accounts` files (default `~/.pyzor`, also honours `PYZOR_HOME`) |
 | `--servers` | `GYZOR_SERVERS` | comma list of `host:port`; bypasses the homedir `servers` file and pyzor discovery |
-| `--timeout` | `GYZOR_TIMEOUT` | per-server network budget |
+| `--timeout` | `GYZOR_TIMEOUT` | total network budget of one operation: name lookup and all servers together (default `5s`) |
 | `--r-count` / `--wl-count` | `GYZOR_R_COUNT` / `GYZOR_WL_COUNT` | report / whitelist thresholds for the check verdict |
 | `--verbose` | `GYZOR_VERBOSE` | per-server logging (errors are logged either way) |
 | `--user` / `--key` / `--salt` | `GYZOR_USER` / `GYZOR_KEY` / `GYZOR_SALT` | account identity used to sign every request. Needs **both** `--user` and `--key`; `--key` may be the combined `salt,key` field. An explicit identity overrides the homedir `accounts` file for all servers. (`--salt` is cosmetic — stored, never sent.) |
 | `--listen` / `--unix` / `--token` | `GYZOR_LISTEN` / `GYZOR_UNIX` / `GYZOR_TOKEN` | `serve` HTTP listen address `host:port` (default loopback `127.0.0.1:8078`), optional Unix socket, shared secret (**required to bind a non-loopback address**) |
-| `--max-concurrent` | `GYZOR_MAX_CONCURRENT` | `serve` max in-flight requests (default 8; over the limit → `503`) |
+| `--max-concurrent` | `GYZOR_MAX_CONCURRENT` | `serve` max in-flight requests (default: the number of CPUs; over the limit → `503`) |
 | `--log-stdout` | `GYZOR_LOG_STDOUT` | `serve` send info/access logs to stdout; **errors/warnings stay on stderr**. `/report`+`/revoke` access logged always, `/check` under `--verbose`. |
 
 With `--servers`/`GYZOR_SERVERS` unset, gyzor falls back to the homedir
 `servers` file and finally the public default; account credentials come from the
 homedir `accounts` file (drop-in with an existing `~/.pyzor` or `/var/lib/pyzor`).
 An explicit but invalid `--servers` value is an error, not a silent fallback to a
-different destination.
+different destination. The same goes for a `servers` or `accounts` file that exists
+but cannot be read, and for a line in `servers` that is no `host:port`; a line in
+`accounts` that makes no sense is skipped with a warning, as in pyzor.
+
+A message without any text, such as one with only a picture, is not checked,
+reported or revoked: `check` exits 1, the others fail. All such messages have the
+same digest, so its counts say nothing about one of them.
 
 ### Credentials
 
@@ -104,9 +114,11 @@ order):
 
 1. **Flags / env** — `--user`+`--key` (`GYZOR_USER`/`GYZOR_KEY`). Good for a
    one-off or a container env; applies to every server and overrides the file.
+   `GYZOR_KEY` is not used for a `--user` other than `GYZOR_USER`.
 2. **`gyzor register`** — saves the identity to `$homedir/accounts` (dir `0700`,
    file `0600`) for every configured server, so later runs sign automatically.
-   Idempotent: re-registering a server replaces its entry.
+   Idempotent: re-registering a server replaces its entry. The file separates its
+   fields by `:`, so register a server with an IPv6 address by its host name.
 3. **The `accounts` file** itself (`host : port : username : salt,key`), drop-in
    with reference pyzor.
 
@@ -142,7 +154,8 @@ version.
 
 `gyzor serve` runs a plain **HTTP/1.1** server. **Safe by default:** it binds
 loopback (`127.0.0.1:8078`) and bounds in-flight requests (`--max-concurrent`,
-default 8 → `503` over the limit). Exposing it on another address requires a
+`503` over the limit). Requests sent by a web page (with an `Origin` header) are
+refused. Exposing it on another address requires a
 `--token` — it refuses a non-loopback bind without one. Set `--listen host:port`
 / `GYZOR_LISTEN` (and/or a Unix socket via `--unix`):
 
@@ -152,6 +165,8 @@ default 8 → `503` over the limit). Exposing it on another address requires a
   per-server breakdown is included for debugging)
 - `POST /report` → `{"reported":true}`
 - `POST /revoke` → `{"revoked":true}`
+  (both `false` + **502** when a server failed, `false` + **422** when the message has
+  no text to report)
 - `GET /metrics` → Prometheus exposition (request/verdict counters, latency histogram)
 - `GET /healthz`
 
@@ -180,18 +195,28 @@ on `/check`, `/report` and `/revoke`. Default bind is loopback `127.0.0.1:8078`
 ## Correctness
 
 The digest is the make-or-break: a wrong digest means the server sees a different
-signature and the check/report is useless. The `pyzor` package is a faithful port
-of pyzor's `digest.py`, gated by a **parity test** that compares gyzor's digest to
-real pyzor 1.1.2 over a 15-message corpus — plain, HTML, multipart/alternative,
-base64 attachment, quoted-printable, CRLF, non-ASCII (UTF-8, latin-1, NBSP,
-high-byte), an embedded `message/rfc822`, malformed base64, and a missing MIME
-boundary. Account signing is pinned to golden vectors from pyzor's `account.py`.
+signature and the check/report is useless. The `pyzor` package is a port of pyzor's
+`digest.py` together with the parts of Python that decide what it reads: the `email`
+and `html.parser` modules and the character sets. Broken mail is read the way Python
+reads it.
+
+- **Digests:** a parity test compares 272 mails with real pyzor 1.1.2: MIME
+  structure, transfer encodings, HTML, character sets, and many kinds of broken mail.
+  CI makes the reference again and fails when it differs.
+- **Protocol:** requests and answers are compared with those of the real client and
+  the real `pyzord`, and CI runs gyzor against a real `pyzord`: ping, check, report,
+  whitelist, with and without an account, and with a wrong key.
+
+The reference is pyzor on **CPython 3.14.11**. Other Python versions read some broken
+mails differently, so pyzor itself then has another digest: up to 3.12, for example,
+base64 stops at padding in the middle of the text. Parts nested more than 100 deep
+are taken as text; Python gives up on such a mail.
 
 The multi-server check verdict matches reference pyzor exactly: a hit requires
 every server to answer, at least one report count above the threshold, and no
 whitelist count above it — counts are never summed across servers. Responses are
 validated (required fields, matching thread id, numeric counts) before they are
-trusted.
+trusted, and a packet that does not answer the request is skipped.
 
 ## Prebuilt binaries
 
@@ -215,7 +240,14 @@ the script itself uses whichever is there.
 
 ```sh
 go build ./cmd/gyzor
-go test ./...                       # incl. the pyzor 1.1.2 digest parity gate + serve tests
+go test ./...                       # incl. the pyzor 1.1.2 digest parity gate + wire tests
+
+# make the reference again, and test against a real pyzord (Python 3.14.11)
+pip install --no-deps pyzor==1.1.2
+python3 pyzor/testdata/gen_expected.py
+python3 pyzor/testdata/pyzor_ref.py record
+GYZOR_TEST_PYTHON=python3 go test -run TestLivePyzord -v ./pyzor
+
 go test -fuzz=FuzzCompute ./pyzor   # MIME/normalizer fuzzing
 ```
 

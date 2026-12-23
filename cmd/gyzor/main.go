@@ -15,13 +15,14 @@
 //	gyzor serve                   # HTTP sidecar: /check /report /revoke /metrics /healthz
 //
 // Every option is settable by flag OR environment variable (flag > env >
-// homedir identity file > default): --homedir/GYZOR_HOMEDIR,
+// homedir files > default): --homedir/GYZOR_HOMEDIR,
 // --servers/GYZOR_SERVERS, --timeout/GYZOR_TIMEOUT, --r-count/GYZOR_R_COUNT,
 // --wl-count/GYZOR_WL_COUNT, --verbose/GYZOR_VERBOSE, the serve-mode
 // --listen/GYZOR_LISTEN, --unix/GYZOR_UNIX, --token/GYZOR_TOKEN, and the
 // account identity --user/GYZOR_USER, --key/GYZOR_KEY, --salt/GYZOR_SALT
 // (--key may be the combined "salt,key" field; an explicit identity applies to
-// every server, overriding the homedir accounts file). genkey reads an optional
+// every server, overriding the homedir accounts file; GYZOR_KEY is not used for
+// a --user other than GYZOR_USER). genkey reads an optional
 // passphrase from GYZOR_PASSPHRASE (empty -> random key).
 package main
 
@@ -30,7 +31,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"net"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -49,73 +49,135 @@ func main() {
 	os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
 }
 
+const ops = "check|report|revoke|digest|ping|genkey|register|serve"
+
 func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("gyzor", flag.ContinueOnError)
 	fs.SetOutput(stderr)
+	// Every option is settable by flag and by env (flag > env > default).
+	env := envReader{stderr}
 	homedir := fs.String("homedir", envStr("GYZOR_HOMEDIR", defaultHome()), "pyzor home dir (servers/accounts files)")
 	serversArg := fs.String("servers", os.Getenv("GYZOR_SERVERS"), "comma-separated host:port list (overrides homedir/servers)")
-	timeout := fs.Duration("timeout", envDur("GYZOR_TIMEOUT", 5*time.Second), "per-server network timeout")
-	rCount := fs.Int("r-count", envInt("GYZOR_R_COUNT"), "check: report count strictly above this counts as a hit")
-	wlCount := fs.Int("wl-count", envInt("GYZOR_WL_COUNT"), "check: whitelist count strictly above this clears a hit")
-	verbose := fs.Bool("verbose", envBool("GYZOR_VERBOSE"), "log per-server detail (errors are logged regardless)")
-	user := fs.String("user", os.Getenv("GYZOR_USER"), "account username (with --key, signs every request; overrides the accounts file)")
-	key := fs.String("key", os.Getenv("GYZOR_KEY"), "account key hex (or the combined \"salt,key\" field); requires --user")
-	salt := fs.String("salt", os.Getenv("GYZOR_SALT"), "account salt hex (cosmetic; stored in the accounts file, not used to sign)")
+	timeout := fs.Duration("timeout", env.dur("GYZOR_TIMEOUT", 5*time.Second), "total network budget of one operation, all servers together")
+	rCount := fs.Int("r-count", env.count("GYZOR_R_COUNT", 0), "check: report count strictly above this counts as a hit")
+	wlCount := fs.Int("wl-count", env.count("GYZOR_WL_COUNT", 0), "check: whitelist count strictly above this clears a hit")
+	verbose := fs.Bool("verbose", env.on("GYZOR_VERBOSE"), "log per-server detail (errors are logged regardless)")
+	user := fs.String("user", "", "account username, default GYZOR_USER (with --key, signs every request; overrides the accounts file)")
+	key := fs.String("key", "", "account key hex, or the combined \"salt,key\" field, default GYZOR_KEY; requires --user")
+	salt := fs.String("salt", "", "account salt hex, default GYZOR_SALT (cosmetic; stored in the accounts file, not used to sign)")
 	listen := fs.String("listen", envStr("GYZOR_LISTEN", "127.0.0.1:8078"), "serve: HTTP listen address host:port — serves /check,/report,/revoke,/metrics,/healthz (default loopback 127.0.0.1:8078; '' disables TCP)")
 	unixSock := fs.String("unix", os.Getenv("GYZOR_UNIX"), "serve: also serve the HTTP API on this Unix socket path (optional)")
-	token := fs.String("token", os.Getenv("GYZOR_TOKEN"), "serve: shared-secret token; required to bind a non-loopback address")
-	maxConc := fs.Int("max-concurrent", envIntOr("GYZOR_MAX_CONCURRENT", runtime.NumCPU()), "serve: max in-flight requests, default = CPU count (over the limit -> 503)")
-	logStdout := fs.Bool("log-stdout", envBool("GYZOR_LOG_STDOUT"), "serve: send info/access logs to stdout; errors stay on stderr")
+	token := fs.String("token", "", "serve: shared-secret token, default GYZOR_TOKEN; required to bind a non-loopback address")
+	maxConc := fs.Int("max-concurrent", env.count("GYZOR_MAX_CONCURRENT", runtime.NumCPU()), "serve: max in-flight requests, default = CPU count (over the limit -> 503)")
+	logStdout := fs.Bool("log-stdout", env.on("GYZOR_LOG_STDOUT"), "serve: send info/access logs to stdout; errors stay on stderr")
 	showVer := fs.Bool("version", false, "print version and exit")
 
 	if err := fs.Parse(args); err != nil {
-		return 2
+		return parseExit(err)
+	}
+	rest := fs.Args()
+	op := ""
+	if len(rest) > 0 {
+		op = rest[0]
+		// Allow flags after the subcommand too (gyzor serve --listen ...), not just
+		// before it — Go's flag package otherwise stops at the first positional.
+		if err := fs.Parse(rest[1:]); err != nil {
+			return parseExit(err)
+		}
 	}
 	if *showVer {
 		fmt.Fprintln(stdout, "gyzor", version)
 		return 0
 	}
-	rest := fs.Args()
-	if len(rest) == 0 {
-		fmt.Fprintln(stderr, "usage: gyzor [flags] check|report|revoke|digest|ping|genkey|register|serve")
+	if op == "" {
+		fmt.Fprintln(stderr, "usage: gyzor [flags] "+ops)
 		return 2
 	}
-	op := rest[0]
-	// Allow flags after the subcommand too (gyzor serve --listen ...), not just
-	// before it — Go's flag package otherwise stops at the first positional.
-	if err := fs.Parse(rest[1:]); err != nil {
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "unexpected argument %q after %s\n", fs.Arg(0), op)
+		return 2
+	}
+	if *rCount < 0 || *wlCount < 0 {
+		fmt.Fprintln(stderr, "--r-count and --wl-count cannot be negative")
 		return 2
 	}
 
-	// A --key given as the combined "salt,key" accounts-file field is split so
-	// either form works on the command line.
-	if *salt == "" && strings.Contains(*key, ",") {
-		s, k, _ := strings.Cut(*key, ",")
-		*salt, *key = s, k
-	}
-
-	// genkey never contacts a server and needs no client/identity.
-	if op == "genkey" {
+	// The commands that need no server and no identity.
+	switch op {
+	case "genkey":
 		return runGenkey(stdout, stderr)
-	}
-
-	acc, err := buildAccount(op, *user, *key, *salt)
-	if err != nil {
-		fmt.Fprintln(stderr, err)
+	case "digest":
+		raw, err := readStdin(stdin, stderr)
+		if err != nil {
+			return 2
+		}
+		if _, err := fmt.Fprintln(stdout, pyzor.Compute(raw)); err != nil {
+			fmt.Fprintln(stderr, "digest:", err)
+			return 1
+		}
+		return 0
+	case "check", "report", "revoke", "ping", "register", "serve":
+	default:
+		fmt.Fprintf(stderr, "unknown op %q\n", op)
 		return 2
 	}
 
-	cli, err := buildClient(*homedir, *serversArg, *timeout, *verbose, acc, stderr)
+	set := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
+	// Secrets are not flag defaults: the usage text prints those, and it ends up in
+	// logs.
+	if !set["token"] {
+		*token = os.Getenv("GYZOR_TOKEN")
+	}
+	envUser := os.Getenv("GYZOR_USER")
+	if !set["user"] {
+		*user = envUser
+	}
+	// The key and salt in the environment go with the user there, if it names one.
+	envIdentity := envUser == "" || envUser == *user
+	if !set["key"] && envIdentity {
+		*key = os.Getenv("GYZOR_KEY")
+		if !set["salt"] {
+			*salt = os.Getenv("GYZOR_SALT")
+		}
+	}
+	// A key given as the combined "salt,key" accounts-file field is split so either
+	// form works. A salt given separately wins.
+	if s, k, ok := strings.Cut(*key, ","); ok {
+		*key = k
+		if *salt == "" {
+			*salt = s
+		}
+	}
+	if *salt == "" && !set["salt"] && envIdentity {
+		*salt = os.Getenv("GYZOR_SALT")
+	}
+
+	servers, err := chosenServers(*serversArg, set["servers"], *homedir)
 	if err != nil {
-		fmt.Fprintln(stderr, err)
+		fmt.Fprintln(stderr, op+":", err)
+		return 2
+	}
+	if op == "register" {
+		return runRegister(*homedir, servers, *user, *key, *salt, stdout, stderr)
+	}
+	acc, err := buildAccount(*user, *key, *salt)
+	if err != nil {
+		fmt.Fprintln(stderr, op+":", err)
+		return 2
+	}
+	cli, err := pyzor.Open(pyzor.Config{
+		Home: *homedir, Servers: servers, DefaultAccount: acc, Timeout: *timeout, Verbose: *verbose,
+		Log: func(s string) { fmt.Fprintln(stderr, s) },
+	})
+	if err != nil {
+		fmt.Fprintln(stderr, op+":", err)
 		return 2
 	}
 
 	switch op {
-	case "register":
-		return runRegister(*homedir, cli.Servers, *user, *key, *salt, stdout, stderr)
 	case "serve":
-		return runServe(cli, serveConfig{listen: *listen, unix: *unixSock, token: *token, maxConc: *maxConc, rCount: *rCount, wlCount: *wlCount, logStdout: *logStdout, verbose: *verbose}, stderr)
+		return runServe(cli, serveConfig{listen: *listen, unix: *unixSock, token: *token, maxConc: *maxConc, rCount: *rCount, wlCount: *wlCount, logStdout: *logStdout, verbose: *verbose}, stdout, stderr)
 	case "ping":
 		if cli.Ping() {
 			fmt.Fprintln(stdout, "ok")
@@ -123,38 +185,41 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		}
 		fmt.Fprintln(stderr, "ping failed")
 		return 1
-	case "digest":
-		raw, err := readCapped(stdin, maxBody)
-		if err != nil {
-			fmt.Fprintln(stderr, "read stdin:", err)
-			return 2
-		}
-		fmt.Fprintln(stdout, pyzor.Compute(raw))
-		return 0
-	case "check", "report", "revoke":
-		raw, err := readCapped(stdin, maxBody)
-		if err != nil {
-			fmt.Fprintln(stderr, "read stdin:", err)
-			return 2
-		}
-		return doMessageOp(cli, op, raw, *rCount, *wlCount, stdout, stderr)
-	default:
-		fmt.Fprintf(stderr, "unknown op %q\n", op)
+	}
+	raw, err := readStdin(stdin, stderr)
+	if err != nil {
 		return 2
 	}
+	return doMessageOp(cli, op, raw, *rCount, *wlCount, stdout, stderr)
+}
+
+// parseExit is the exit code after a flag error; asking for help is not one.
+func parseExit(err error) int {
+	if errors.Is(err, flag.ErrHelp) {
+		return 0
+	}
+	return 2
 }
 
 func doMessageOp(cli *pyzor.Client, op string, raw []byte, rCount, wlCount int, stdout, stderr io.Writer) int {
 	switch op {
 	case "check":
 		res := cli.Check(raw)
+		if res.NoDigest {
+			fmt.Fprintln(stderr, "check: the message has no text to make a digest of, so no server was asked")
+			return 1
+		}
 		for _, s := range res.Servers {
 			// Mirror pyzor's per-server output: "host:port\t(code, 'diag')\tcount\twl".
 			if s.Err != nil {
-				fmt.Fprintf(stdout, "%s\t(%d, '%s')\n", s.Server, 0, s.Err)
+				fmt.Fprintf(stdout, "%s\t(%d, %s)\n", s.Server, 0, quote(s.Err.Error()))
 				continue
 			}
-			fmt.Fprintf(stdout, "%s\t(%d, '%s')\t%d\t%d\n", s.Server, s.Code, s.Diag, s.Count, s.WLCount)
+			if s.Code != 200 {
+				fmt.Fprintf(stdout, "%s\t(%d, %s)\n", s.Server, s.Code, quote(s.Diag))
+				continue
+			}
+			fmt.Fprintf(stdout, "%s\t(%d, %s)\t%d\t%d\n", s.Server, s.Code, quote(s.Diag), s.Count, s.WLCount)
 		}
 		// pyzor decides a hit per-server (never sums counts across servers).
 		if res.Hit(rCount, wlCount) {
@@ -177,16 +242,20 @@ func doMessageOp(cli *pyzor.Client, op string, raw []byte, rCount, wlCount int, 
 	return 2
 }
 
+// quote shows server text in the single quotes of pyzor's output, with control
+// characters escaped: the text comes from the network and must not reach a terminal
+// as is.
+func quote(s string) string {
+	q := strconv.Quote(s)
+	q = strings.ReplaceAll(q[1:len(q)-1], `\"`, `"`)
+	return "'" + strings.ReplaceAll(q, "'", `\'`) + "'"
+}
+
 // buildAccount turns the identity flags into the account that signs requests.
 // An explicit identity needs BOTH a username and a key; supplying only one is a
 // usage error rather than a silent fallback to anonymous (which would send
-// requests unsigned to a server that expects authentication). register is
-// exempt — it derives/persists credentials itself and signs nothing — so it
-// always gets the zero (anonymous) account here.
-func buildAccount(op, user, key, salt string) (pyzor.Account, error) {
-	if op == "register" {
-		return pyzor.Account{}, nil
-	}
+// requests unsigned to a server that expects authentication).
+func buildAccount(user, key, salt string) (pyzor.Account, error) {
 	switch {
 	case user == "" && key == "":
 		return pyzor.Account{}, nil // no identity -> anonymous / homedir accounts file
@@ -198,19 +267,23 @@ func buildAccount(op, user, key, salt string) (pyzor.Account, error) {
 	return pyzor.Account{Username: user, Salt: salt, Key: key}, nil
 }
 
-func buildClient(homedir, serversArg string, timeout time.Duration, verbose bool, acc pyzor.Account, logw io.Writer) (*pyzor.Client, error) {
-	cfg := pyzor.Config{Home: homedir, Timeout: timeout, Verbose: verbose, DefaultAccount: acc}
-	if logw != nil {
-		cfg.Log = func(s string) { fmt.Fprintln(logw, s) }
+// chosenServers are the servers of --servers or GYZOR_SERVERS, else those of the
+// homedir, else the public server.
+func chosenServers(arg string, explicit bool, homedir string) ([]pyzor.Server, error) {
+	if explicit || arg != "" {
+		return parseServersArg(arg)
 	}
-	if serversArg != "" {
-		servers, err := parseServersArg(serversArg)
-		if err != nil {
+	var servers []pyzor.Server
+	if homedir != "" { // not ./servers
+		var err error
+		if servers, err = pyzor.ReadServers(filepath.Join(homedir, "servers")); err != nil {
 			return nil, err
 		}
-		cfg.Servers = servers
 	}
-	return pyzor.New(cfg), nil
+	if len(servers) == 0 {
+		servers = []pyzor.Server{pyzor.DefaultServer}
+	}
+	return servers, nil
 }
 
 // parseServersArg parses the --servers override. An explicit but invalid value
@@ -219,39 +292,20 @@ func buildClient(homedir, serversArg string, timeout time.Duration, verbose bool
 // the message or report to an unintended server.
 func parseServersArg(arg string) ([]pyzor.Server, error) {
 	var out []pyzor.Server
-	for _, part := range splitComma(arg) {
-		host, port, ok := splitHostPort(part)
-		if !ok {
-			return nil, fmt.Errorf("invalid --servers entry %q (want host:port)", part)
+	for _, part := range strings.Split(arg, ",") {
+		if part = strings.TrimSpace(part); part == "" {
+			continue
 		}
-		out = append(out, pyzor.Server{Host: host, Port: port})
+		s, err := pyzor.ParseServer(part)
+		if err != nil {
+			return nil, fmt.Errorf("invalid --servers: %w", err)
+		}
+		out = append(out, s)
 	}
 	if len(out) == 0 {
 		return nil, fmt.Errorf("--servers is empty")
 	}
 	return out, nil
-}
-
-func splitComma(s string) []string {
-	var out []string
-	for _, p := range strings.Split(s, ",") {
-		if p = strings.TrimSpace(p); p != "" {
-			out = append(out, p)
-		}
-	}
-	return out
-}
-
-func splitHostPort(s string) (host string, port int, ok bool) {
-	h, p, err := net.SplitHostPort(s)
-	if err != nil {
-		return "", 0, false
-	}
-	n, err := strconv.Atoi(p)
-	if err != nil {
-		return "", 0, false
-	}
-	return h, n, true
 }
 
 func defaultHome() string {
@@ -264,7 +318,50 @@ func defaultHome() string {
 	return ".pyzor"
 }
 
-// --- env-var fallbacks (flag > env > default) ---
+// envReader reads typed environment variables and warns about a value it cannot
+// use, because the default that replaces it may not be what the operator meant.
+type envReader struct{ warn io.Writer }
+
+func (e envReader) bad(key, want string) {
+	fmt.Fprintf(e.warn, "gyzor: ignoring %s: want %s\n", key, want)
+}
+
+func (e envReader) count(key string, def int) int {
+	v := os.Getenv(key)
+	if v == "" {
+		return def
+	}
+	n, err := strconv.ParseInt(v, 10, 32)
+	if err != nil || n < 0 {
+		e.bad(key, "a whole number from 0")
+		return def
+	}
+	return int(n)
+}
+
+func (e envReader) dur(key string, def time.Duration) time.Duration {
+	v := os.Getenv(key)
+	if v == "" {
+		return def
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil {
+		e.bad(key, "a duration with a unit, such as 5s")
+		return def
+	}
+	return d
+}
+
+func (e envReader) on(key string) bool {
+	switch strings.ToLower(os.Getenv(key)) {
+	case "1", "true", "yes", "on":
+		return true
+	case "", "0", "false", "no", "off":
+		return false
+	}
+	e.bad(key, "true or false")
+	return false
+}
 
 func envStr(key, def string) string {
 	if v := os.Getenv(key); v != "" {
@@ -273,40 +370,12 @@ func envStr(key, def string) string {
 	return def
 }
 
-func envInt(key string) int {
-	if v := os.Getenv(key); v != "" {
-		if n, err := strconv.Atoi(v); err == nil {
-			return n
-		}
+func readStdin(stdin io.Reader, stderr io.Writer) ([]byte, error) {
+	raw, err := readCapped(stdin, maxBody)
+	if err != nil {
+		fmt.Fprintln(stderr, "read stdin:", err)
 	}
-	return 0
-}
-
-func envDur(key string, def time.Duration) time.Duration {
-	if v := os.Getenv(key); v != "" {
-		if d, err := time.ParseDuration(v); err == nil {
-			return d
-		}
-	}
-	return def
-}
-
-func envBool(key string) bool {
-	switch strings.ToLower(os.Getenv(key)) {
-	case "1", "true", "yes", "on":
-		return true
-	}
-	return false
-}
-
-// envIntOr reads an int env var, returning def when unset/invalid.
-func envIntOr(key string, def int) int {
-	if v := os.Getenv(key); v != "" {
-		if n, err := strconv.Atoi(v); err == nil {
-			return n
-		}
-	}
-	return def
+	return raw, err
 }
 
 // errTooLarge is returned by readCapped when input exceeds the cap, so the
