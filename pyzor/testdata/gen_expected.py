@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
-"""Generate expected.tsv from the corpus using the REAL pyzor DataDigester.
+"""Write expected.tsv: the digests of the test mails according to the REAL pyzor.
 
-This is the source of truth for the gyzor digest parity test. Run it with pyzor
-installed (the gyzor CI does this in a python step):
+It is the source of truth for the parity test. Run it with pyzor 1.1.2 on CPython
+3.14.11 (pip install --no-deps pyzor==1.1.2); CI does so and fails when the committed
+file differs. Python itself reads some mails differently in other versions.
 
-    pip install pyzor
-    python3 gen_expected.py
-
-It writes "<name>\t<sha1hex>" lines for every testdata/corpus/*.eml.
+The mails are corpus/*.eml and the lines of mails.txt: a name, a tab, and the mail
+with \\n, \\r, \\t and \\xNN escapes.
 """
 import email
 import glob
@@ -16,18 +15,19 @@ import os
 from pyzor.digest import DataDigester
 
 here = os.path.dirname(os.path.abspath(__file__))
-corpus = os.path.join(here, "corpus")
-out = os.path.join(here, "expected.tsv")
 
-lines = []
-for path in sorted(glob.glob(os.path.join(corpus, "*.eml"))):
-    name = os.path.basename(path)
+mails = []
+for path in sorted(glob.glob(os.path.join(here, "corpus", "*.eml"))):
     with open(path, "rb") as fh:
-        msg = email.message_from_bytes(fh.read())
-    digest = DataDigester(msg).value
-    lines.append("%s\t%s" % (name, digest))
+        mails.append((os.path.basename(path), fh.read()))
+with open(os.path.join(here, "mails.txt"), encoding="ascii") as fh:
+    for line in fh:
+        name, text = line.rstrip("\n").split("\t")
+        mails.append((name, text.encode("ascii").decode("unicode_escape").encode("latin-1")))
 
-with open(out, "w") as fh:
-    fh.write("\n".join(lines) + "\n")
+out = os.path.join(here, "expected.tsv")
+with open(out, "w", encoding="ascii") as fh:
+    for name, raw in mails:
+        fh.write("%s\t%s\n" % (name, DataDigester(email.message_from_bytes(raw)).value))
 
-print("wrote %d digests to %s" % (len(lines), out))
+print("wrote %d digests to %s" % (len(mails), out))

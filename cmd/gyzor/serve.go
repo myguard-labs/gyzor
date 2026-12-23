@@ -1,7 +1,10 @@
 package main
 
 import (
+	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -10,23 +13,20 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/myguard-labs/gyzor/pyzor"
 )
 
-// maxBody bounds a message read from an HTTP request body (pyzor messages are
-// small; the digest is computed over the whole body).
-const maxBody = 16 << 20 // 16 MiB
-
-// serveConfig is resolved from flags/env (flag > env > default).
+// serveConfig is resolved from flags/env (flag > env > homedir files > default).
 type serveConfig struct {
-	listen    string // TCP address, e.g. "127.0.0.1:8078" (empty = disabled)
+	listen    string // TCP address, e.g. "127.0.0.1:8080" (empty = disabled)
 	unix      string // Unix socket path (empty = disabled)
 	token     string // optional shared secret (Bearer or X-GYZOR-Token)
 	maxConc   int    // max in-flight requests (bounded concurrency)
-	rCount    int    // check verdict: report count strictly above this is a hit
-	wlCount   int    // check verdict: whitelist count strictly above this clears it
+	rCount    int    // a report count above this is a hit
+	wlCount   int    // a whitelist count above this clears a hit
 	logStdout bool   // send info/access logs to stdout (errors stay on stderr)
 	verbose   bool   // also log /check access lines (high volume)
 }
@@ -40,8 +40,8 @@ type statusWriter struct {
 func (w *statusWriter) WriteHeader(c int) { w.code = c; w.ResponseWriter.WriteHeader(c) }
 
 // safetyCheck refuses an unsafe-by-default configuration: a tokenless server
-// must not expose its state-changing endpoints (/report, /revoke) to the
-// network. With no token, only a loopback TCP bind (or a Unix socket) is
+// must not expose its state-changing endpoint (/report and /revoke write public Pyzor counts)
+// to the network. With no token, only a loopback TCP bind (or a Unix socket) is
 // allowed; binding all interfaces or a routable address requires a token.
 func (cfg serveConfig) safetyCheck() error {
 	if cfg.token != "" || cfg.listen == "" {
@@ -54,7 +54,7 @@ func (cfg serveConfig) safetyCheck() error {
 }
 
 // isLoopbackListen reports whether a TCP listen address binds only loopback. An
-// empty host (":8078") means all interfaces — not loopback.
+// empty host (":8080") means all interfaces — not loopback.
 func isLoopbackListen(addr string) bool {
 	host, _, err := net.SplitHostPort(addr)
 	if err != nil {
@@ -70,31 +70,50 @@ func isLoopbackListen(addr string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-// runServe starts the HTTP daemon: /check, /report, /revoke (gozer-shaped JSON),
-// /metrics (Prometheus), /healthz. It mirrors the in-process library so a
-// standalone gyzor can be a pyzor sidecar, parallel to `gdcc serve`.
-func runServe(cli *pyzor.Client, cfg serveConfig, stderr io.Writer) int {
-	// Two loggers: info/access (stdout when --log-stdout) and errors (always
-	// stderr) so a log shipper can separate streams. No in-app timestamps —
-	// the supervisor/container adds them.
-	var infoW io.Writer = stderr
-	if cfg.logStdout {
-		infoW = os.Stdout
-	}
-	info := log.New(infoW, "gyzor: ", 0)
-	errl := log.New(stderr, "gyzor: ", 0)
+// maxBody bounds a message, from stdin or an HTTP request (pyzor messages are
+// small; the digest is computed over the whole body).
+const maxBody = 16 << 20 // 16 MiB
 
-	if err := cfg.safetyCheck(); err != nil {
-		errl.Println("serve:", err)
-		return 2
+const (
+	defaultTimeout = 5 * time.Second // what the client uses for a zero timeout
+	readTimeout    = 30 * time.Second
+	defaultMaxConc = 8 // when --max-concurrent is below 1
+)
+
+// removeStaleSocket clears the --unix path for a new listener. Only a socket that
+// nobody answers on is removed: any other file is not ours to delete, and a live
+// socket belongs to another instance.
+func removeStaleSocket(path string) error {
+	fi, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
 	}
+	if err != nil {
+		return err
+	}
+	if fi.Mode()&os.ModeSocket == 0 {
+		return fmt.Errorf("%s exists and is not a socket", path)
+	}
+	conn, err := net.DialTimeout("unix", path, time.Second)
+	if err == nil {
+		_ = conn.Close()
+		return fmt.Errorf("%s is in use by a running server", path)
+	}
+	// Any other error, such as a full queue or no permission, can come from a
+	// server that is running.
+	if !errors.Is(err, syscall.ECONNREFUSED) {
+		return fmt.Errorf("%s may be in use: %w", path, err)
+	}
+	return os.Remove(path)
+}
+
+// newHandler builds the complete HTTP handler, including the concurrency limit.
+func newHandler(cli *pyzor.Client, cfg serveConfig, m *metrics, info *log.Logger) http.Handler {
 	if cfg.maxConc < 1 {
-		cfg.maxConc = 8
+		cfg.maxConc = defaultMaxConc
 	}
-	m := newMetrics()
-	// Bound in-flight requests: each fans out UDP queries to every pyzor server,
-	// so an unbounded server is a socket/goroutine storm under load. Over the
-	// limit -> 503.
+	// Bound in-flight requests: each fans out UDP queries to the Pyzor servers, so an
+	// unbounded server is a socket/goroutine storm under load. Over the limit -> 503.
 	sem := make(chan struct{}, cfg.maxConc)
 	gate := func(next http.HandlerFunc) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
@@ -107,8 +126,8 @@ func runServe(cli *pyzor.Client, cfg serveConfig, stderr io.Writer) int {
 			}
 		}
 	}
-	// access logs one line per request to the info stream. /check is high
-	// volume, so it is logged only under --verbose; /report and /revoke always.
+	// access logs one line per request to the info stream; /check is high
+	// volume so it logs only under --verbose, the others always.
 	access := func(name string, next http.HandlerFunc) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
 			start := time.Now()
@@ -121,21 +140,71 @@ func runServe(cli *pyzor.Client, cfg serveConfig, stderr io.Writer) int {
 		}
 	}
 	mux := http.NewServeMux()
-	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/healthz", getOnly(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, "ok\n")
-	})
-	mux.Handle("/metrics", m)
-	mux.HandleFunc("/check", cfg.auth(gate(access("check", m.instrument(checkHandler(cli, cfg, m))))))
-	mux.HandleFunc("/report", cfg.auth(gate(access("report", m.instrument(reportHandler(cli, m))))))
-	mux.HandleFunc("/revoke", cfg.auth(gate(access("revoke", m.instrument(revokeHandler(cli, m))))))
+	}))
+	mux.HandleFunc("/metrics", getOnly(m.ServeHTTP))
+	for name, h := range map[string]http.HandlerFunc{
+		"check":  checkHandler(cli, cfg, m),
+		"report": reportHandler(cli, m),
+		"revoke": revokeHandler(cli, m),
+	} {
+		mux.HandleFunc("/"+name, noBrowser(cfg.auth(gate(access(name, m.instrument(h))))))
+	}
+	return mux
+}
 
-	// WriteTimeout must exceed the pyzor client budget so a slow upstream is
-	// not cut off mid-answer; IdleTimeout bounds keep-alive connections.
+// getOnly restricts a read-only endpoint to GET and HEAD.
+func getOnly(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.Header().Set("Allow", "GET, HEAD")
+			http.Error(w, "GET required", http.StatusMethodNotAllowed)
+			return
+		}
+		next(w, r)
+	}
+}
+
+// noBrowser refuses requests sent by a web page. Browsers add Origin to every
+// POST, mail software does not; without this check any site the user visits could
+// report mail through a tokenless server on loopback.
+func noBrowser(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Origin") != "" {
+			http.Error(w, "browser requests are not accepted", http.StatusForbidden)
+			return
+		}
+		next(w, r)
+	}
+}
+
+// runServe starts the HTTP daemon: /check, /report, /revoke (gozer-shaped JSON),
+// /metrics (Prometheus), /healthz. It mirrors the in-process library so a
+// standalone gyzor can be a Pyzor sidecar.
+func runServe(cli *pyzor.Client, cfg serveConfig, stdout, stderr io.Writer) int {
+	var infoW io.Writer = stderr
+	if cfg.logStdout {
+		infoW = stdout
+	}
+	info := log.New(infoW, "gyzor: ", 0)
+	errl := log.New(stderr, "gyzor: ", 0)
+
+	if err := cfg.safetyCheck(); err != nil {
+		errl.Println("serve:", err)
+		return 2
+	}
+	timeout := cli.Timeout
+	if timeout <= 0 {
+		timeout = defaultTimeout
+	}
+	// The write timeout starts when the request header is in, so it has to cover
+	// the upload and the Pyzor budget, and leave time for the answer.
 	srv := &http.Server{
-		Handler:           mux,
+		Handler:           newHandler(cli, cfg, newMetrics(), info),
 		ReadHeaderTimeout: 10 * time.Second,
-		ReadTimeout:       30 * time.Second,
-		WriteTimeout:      cli.Timeout + 15*time.Second,
+		ReadTimeout:       readTimeout,
+		WriteTimeout:      readTimeout + timeout + 15*time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
 
@@ -150,7 +219,10 @@ func runServe(cli *pyzor.Client, cfg serveConfig, stderr io.Writer) int {
 		info.Println("listening on", cfg.listen)
 	}
 	if cfg.unix != "" {
-		_ = os.Remove(cfg.unix)
+		if err := removeStaleSocket(cfg.unix); err != nil {
+			errl.Println("listen unix:", err)
+			return 1
+		}
 		ln, err := net.Listen("unix", cfg.unix)
 		if err != nil {
 			errl.Println("listen unix:", err)
@@ -190,10 +262,11 @@ func runServe(cli *pyzor.Client, cfg serveConfig, stderr io.Writer) int {
 // sidecar (reject = listed spam, accept = clean), plus the raw counts and the
 // per-server breakdown for debugging.
 type checkResponse struct {
-	Action    string       `json:"action"` // reject | accept
+	Action    string       `json:"action"` // reject | accept | unknown
 	Hit       bool         `json:"hit"`
-	Count     int          `json:"count"`     // max report count across servers
-	Whitelist int          `json:"whitelist"` // max whitelist count across servers
+	Count     int          `json:"count"`               // max report count across servers
+	Whitelist int          `json:"whitelist"`           // max whitelist count across servers
+	NoDigest  bool         `json:"no_digest,omitempty"` // nothing to check: no text in the message
 	Servers   []serverJSON `json:"servers,omitempty"`
 }
 
@@ -213,13 +286,12 @@ func checkHandler(cli *pyzor.Client, cfg serveConfig, m *metrics) http.HandlerFu
 			return
 		}
 		m.inc(&m.checkTotal)
-		res := cli.Check(msg)
-		out := checkResponse{Count: res.Count, Whitelist: res.Whitelist}
+		res := cli.CheckContext(r.Context(), msg)
+		out := checkResponse{Count: res.Count, Whitelist: res.Whitelist, NoDigest: res.NoDigest}
 		for _, s := range res.Servers {
 			sj := serverJSON{Server: s.Server.String(), Code: s.Code, Diag: s.Diag, Count: s.Count, WLCount: s.WLCount}
 			if s.Err != nil {
 				sj.Err = s.Err.Error()
-				m.inc(&m.errorTotal)
 			}
 			out.Servers = append(out.Servers, sj)
 		}
@@ -228,6 +300,7 @@ func checkHandler(cli *pyzor.Client, cfg serveConfig, m *metrics) http.HandlerFu
 		// conflating it with "accept". A hit needs every queried server to answer.
 		if !res.AllOK() {
 			out.Action = "unknown"
+			m.inc(&m.errorTotal)
 			m.verdictInc("unknown")
 			writeJSON(w, http.StatusBadGateway, out)
 			return
@@ -249,14 +322,22 @@ func reportHandler(cli *pyzor.Client, m *metrics) http.HandlerFunc {
 			return
 		}
 		m.inc(&m.reportTotal)
-		ok := cli.Report(msg)
-		if !ok {
+		if err := cli.ReportContext(r.Context(), msg); err != nil {
 			m.inc(&m.errorTotal)
-			writeJSON(w, http.StatusBadGateway, map[string]bool{"reported": false})
+			writeJSON(w, failureStatus(err), map[string]bool{"reported": false})
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]bool{"reported": true})
 	}
+}
+
+// failureStatus tells a message that can never be reported from a failure that may
+// pass.
+func failureStatus(err error) int {
+	if errors.Is(err, pyzor.ErrNoDigest) {
+		return http.StatusUnprocessableEntity
+	}
+	return http.StatusBadGateway
 }
 
 func revokeHandler(cli *pyzor.Client, m *metrics) http.HandlerFunc {
@@ -266,10 +347,9 @@ func revokeHandler(cli *pyzor.Client, m *metrics) http.HandlerFunc {
 			return
 		}
 		m.inc(&m.revokeTotal)
-		ok := cli.Whitelist(msg)
-		if !ok {
+		if err := cli.WhitelistContext(r.Context(), msg); err != nil {
 			m.inc(&m.errorTotal)
-			writeJSON(w, http.StatusBadGateway, map[string]bool{"revoked": false})
+			writeJSON(w, failureStatus(err), map[string]bool{"revoked": false})
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]bool{"revoked": true})
@@ -278,6 +358,7 @@ func revokeHandler(cli *pyzor.Client, m *metrics) http.HandlerFunc {
 
 func readBody(w http.ResponseWriter, r *http.Request) ([]byte, error) {
 	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
 		http.Error(w, "POST required", http.StatusMethodNotAllowed)
 		return nil, fmt.Errorf("method")
 	}
@@ -305,6 +386,7 @@ func (cfg serveConfig) auth(next http.HandlerFunc) http.HandlerFunc {
 	if cfg.token == "" {
 		return next
 	}
+	want := sha256.Sum256([]byte(cfg.token))
 	return func(w http.ResponseWriter, r *http.Request) {
 		got := r.Header.Get("X-GYZOR-Token")
 		if got == "" {
@@ -312,7 +394,9 @@ func (cfg serveConfig) auth(next http.HandlerFunc) http.HandlerFunc {
 				got = strings.TrimPrefix(a, "Bearer ")
 			}
 		}
-		if got != cfg.token {
+		// Comparing hashes hides the token's length as well as its content.
+		sum := sha256.Sum256([]byte(got))
+		if subtle.ConstantTimeCompare(sum[:], want[:]) != 1 {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}

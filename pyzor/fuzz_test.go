@@ -16,6 +16,9 @@ func FuzzCompute(f *testing.F) {
 	for _, s := range seeds {
 		f.Add([]byte(s))
 	}
+	for _, mail := range testMails(f) {
+		f.Add(mail)
+	}
 	f.Fuzz(func(t *testing.T, raw []byte) {
 		got := Compute(raw)
 		if len(got) != 40 {

@@ -63,7 +63,7 @@ func TestCLIDigest(t *testing.T) {
 
 func TestCLICheckHit(t *testing.T) {
 	addr := startFake(t, okResp(10, 0))
-	code, out, _ := runCLI(t, []string{"--servers", addr, "--timeout", "500ms", "check"}, "spam body\n")
+	code, out, _ := runCLI(t, []string{"--servers", addr, "--timeout", "500ms", "check"}, probe)
 	if code != 0 {
 		t.Errorf("expected hit (exit 0), got %d; out=%q", code, out)
 	}
@@ -74,7 +74,7 @@ func TestCLICheckHit(t *testing.T) {
 
 func TestCLICheckMiss(t *testing.T) {
 	addr := startFake(t, okResp(0, 0))
-	code, _, _ := runCLI(t, []string{"--servers", addr, "--timeout", "500ms", "check"}, "ham body\n")
+	code, _, _ := runCLI(t, []string{"--servers", addr, "--timeout", "500ms", "check"}, probe)
 	if code != 1 {
 		t.Errorf("expected miss (exit 1), got %d", code)
 	}
@@ -84,7 +84,7 @@ func TestCLICheckNoSum(t *testing.T) {
 	a := startFake(t, okResp(1, 0))
 	b := startFake(t, okResp(1, 0))
 	// threshold 1 across two Count=1 servers: pyzor-correct = miss (no summing).
-	code, _, _ := runCLI(t, []string{"--servers", a + "," + b, "--timeout", "500ms", "--r-count", "1", "check"}, "x\n")
+	code, _, _ := runCLI(t, []string{"--servers", a + "," + b, "--timeout", "500ms", "--r-count", "1", "check"}, probe)
 	if code != 1 {
 		t.Errorf("two Count=1 servers must miss at r-count=1, got exit %d", code)
 	}
@@ -92,7 +92,7 @@ func TestCLICheckNoSum(t *testing.T) {
 
 func TestCLIReport(t *testing.T) {
 	addr := startFake(t, okResp(0, 0))
-	code, _, _ := runCLI(t, []string{"--servers", addr, "--timeout", "500ms", "report"}, "spam\n")
+	code, _, _ := runCLI(t, []string{"--servers", addr, "--timeout", "500ms", "report"}, probe)
 	if code != 0 {
 		t.Errorf("report should succeed, got %d", code)
 	}
@@ -121,7 +121,7 @@ func TestParseServersArg(t *testing.T) {
 }
 
 func TestCLIInvalidServersIsUsageError(t *testing.T) {
-	code, _, errb := runCLI(t, []string{"--servers", "not-an-address", "check"}, "x\n")
+	code, _, errb := runCLI(t, []string{"--servers", "not-an-address", "check"}, probe)
 	if code != 2 {
 		t.Errorf("invalid --servers should exit 2 (usage), got %d", code)
 	}
@@ -136,7 +136,7 @@ func TestCLIWhitelistOnOtherServerClearsHit(t *testing.T) {
 	a := startFake(t, okResp(10, 0))
 	b := startFake(t, okResp(0, 2))
 	code, _, _ := runCLI(t, []string{"--servers", a + "," + b, "--timeout", "500ms",
-		"--r-count", "1", "--wl-count", "1", "check"}, "x\n")
+		"--r-count", "1", "--wl-count", "1", "check"}, probe)
 	if code != 1 {
 		t.Errorf("whitelist on another server must clear the hit (miss, exit 1), got %d", code)
 	}
@@ -147,7 +147,7 @@ func TestCLINotAllOKIsMiss(t *testing.T) {
 	a := startFake(t, okResp(10, 0))
 	dead := startFake(t, func([]byte) []byte { return nil }) // silent: forces a timeout
 	code, _, _ := runCLI(t, []string{"--servers", a + "," + dead, "--timeout", "300ms",
-		"--r-count", "1", "check"}, "x\n")
+		"--r-count", "1", "check"}, probe)
 	if code != 1 {
 		t.Errorf("a server error must make the check a miss (exit 1), got %d", code)
 	}

@@ -2,11 +2,8 @@ package main
 
 import (
 	"encoding/json"
-	"fmt"
-	"net"
 	"net/http"
 	"net/http/httptest"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -14,41 +11,17 @@ import (
 	"github.com/myguard-labs/gyzor/pyzor"
 )
 
-// fakePyzor is a local UDP pyzor server for serve tests: it echoes the request
-// Thread and answers Code 200 with the given count / whitelist count.
-func fakePyzor(t *testing.T, count, wl int) pyzor.Server {
+func clientFor(t *testing.T, addrs ...string) *pyzor.Client {
 	t.Helper()
-	pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	servers, err := parseServersArg(strings.Join(addrs, ","))
 	if err != nil {
-		t.Fatalf("listen: %v", err)
+		t.Fatal(err)
 	}
-	host, portStr, _ := net.SplitHostPort(pc.LocalAddr().String())
-	port, _ := strconv.Atoi(portStr)
-	go func() {
-		buf := make([]byte, 65535)
-		for {
-			n, raddr, err := pc.ReadFromUDP(buf)
-			if err != nil {
-				return
-			}
-			thread := "0"
-			for _, ln := range strings.Split(string(buf[:n]), "\n") {
-				if strings.HasPrefix(ln, "Thread: ") {
-					thread = strings.TrimSpace(ln[len("Thread: "):])
-				}
-			}
-			resp := fmt.Sprintf("Code: 200\nDiag: OK\nPV: 2.1\nThread: %s\nCount: %d\nWL-Count: %d\n",
-				thread, count, wl)
-			_, _ = pc.WriteToUDP([]byte(resp), raddr)
-		}
-	}()
-	t.Cleanup(func() { pc.Close() })
-	return pyzor.Server{Host: host, Port: port}
+	return pyzor.New(pyzor.Config{Servers: servers, Timeout: time.Second, Log: func(string) {}})
 }
 
 func testClient(t *testing.T, count, wl int) *pyzor.Client {
-	s := fakePyzor(t, count, wl)
-	return pyzor.New(pyzor.Config{Servers: []pyzor.Server{s}, Timeout: time.Second})
+	return clientFor(t, startFake(t, okResp(count, wl)))
 }
 
 const probe = "From: a@b.c\r\nSubject: hi\r\n\r\nthe quick brown fox jumps over the lazy dog today here now\r\n"

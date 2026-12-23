@@ -33,20 +33,3 @@ func TestHitVerdictMatrix(t *testing.T) {
 		}
 	}
 }
-
-func TestRequireCounts(t *testing.T) {
-	full := &response{fields: map[string]string{"Count": "3", "WL-Count": "0"}}
-	if err := full.requireCounts(); err != nil {
-		t.Errorf("complete counts should pass: %v", err)
-	}
-	bad := []*response{
-		{fields: map[string]string{"WL-Count": "0"}},               // missing Count
-		{fields: map[string]string{"Count": "3"}},                  // missing WL-Count
-		{fields: map[string]string{"Count": "x", "WL-Count": "0"}}, // nonnumeric Count
-	}
-	for i, r := range bad {
-		if err := r.requireCounts(); err == nil {
-			t.Errorf("case %d: expected error for malformed counts", i)
-		}
-	}
-}

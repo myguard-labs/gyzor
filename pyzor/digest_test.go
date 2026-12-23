@@ -1,54 +1,69 @@
 package pyzor
 
 import (
-	"bufio"
+	"crypto/sha1" // #nosec G505 -- the protocol's own hash
+	"encoding/hex"
 	"math/rand"
 	"os"
+	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 )
 
-// corpus messages live in testdata/corpus/*.eml; expected digests (produced by
-// REAL pyzor — see testdata/gen_expected.py) live in testdata/expected.tsv as
-// "<name>\t<sha1hex>" lines. This is the make-or-break parity gate: gyzor must
-// produce the identical digest pyzor would send to the server.
-func TestParityAgainstPyzor(t *testing.T) {
-	f, err := os.Open("testdata/expected.tsv")
+// testMails returns the mails of testdata/corpus and testdata/mails.txt by name.
+func testMails(t testing.TB) map[string][]byte {
+	t.Helper()
+	mails := map[string][]byte{}
+	files, err := filepath.Glob("testdata/corpus/*.eml")
 	if err != nil {
-		t.Skipf("no expected.tsv (run testdata/gen_expected.py with real pyzor): %v", err)
-	}
-	defer f.Close()
-
-	sc := bufio.NewScanner(f)
-	n := 0
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		parts := strings.SplitN(line, "\t", 2)
-		if len(parts) != 2 {
-			t.Fatalf("bad expected.tsv line: %q", line)
-		}
-		name, want := parts[0], parts[1]
-		raw, err := os.ReadFile("testdata/corpus/" + name)
-		if err != nil {
-			t.Fatalf("read corpus %s: %v", name, err)
-		}
-		got := Compute(raw)
-		if got != want {
-			t.Errorf("%s: digest mismatch\n  got  %s\n  want %s", name, got, want)
-		}
-		n++
-	}
-	if err := sc.Err(); err != nil {
 		t.Fatal(err)
 	}
-	if n == 0 {
-		t.Skip("expected.tsv empty")
+	for _, f := range files {
+		if mails[filepath.Base(f)], err = os.ReadFile(f); err != nil { // #nosec G304 -- test data
+			t.Fatal(err)
+		}
 	}
-	t.Logf("parity verified over %d corpus messages", n)
+	text, err := os.ReadFile("testdata/mails.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range strings.Split(strings.TrimSpace(string(text)), "\n") {
+		name, escaped, _ := strings.Cut(line, "\t")
+		raw, err := strconv.Unquote(`"` + escaped + `"`)
+		if err != nil {
+			t.Fatalf("mails.txt: %s: %v", name, err)
+		}
+		mails[name] = []byte(raw)
+	}
+	return mails
+}
+
+// TestParityAgainstPyzor is the make-or-break gate: gyzor must produce the digest that
+// pyzor would send to the server. expected.tsv comes from the real pyzor, see
+// testdata/gen_expected.py.
+func TestParityAgainstPyzor(t *testing.T) {
+	mails := testMails(t)
+	expected, err := os.ReadFile("testdata/expected.tsv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]bool{}
+	for _, line := range strings.Split(strings.TrimSpace(string(expected)), "\n") {
+		name, want, _ := strings.Cut(line, "\t")
+		raw, ok := mails[name]
+		if !ok || seen[name] {
+			t.Fatalf("expected.tsv: unknown or repeated mail %q", name)
+		}
+		seen[name] = true
+		if got := Compute(raw); got != want {
+			t.Errorf("%s: digest %s, want %s", name, got, want)
+		}
+	}
+	if len(seen) != len(mails) {
+		t.Fatalf("expected.tsv has %d of the %d mails", len(seen), len(mails))
+	}
 }
 
 func TestNormalizeOptimizedMatchesReference(t *testing.T) {
@@ -92,12 +107,26 @@ func TestNormalize(t *testing.T) {
 	}
 }
 
-func TestAtomicShortMessage(t *testing.T) {
-	// <=4 lines -> whole-message digest; just assert determinism + non-empty.
-	msg := []byte("Subject: hi\r\n\r\nshortbody line\r\n")
-	a := Compute(msg)
-	b := Compute(msg)
-	if a != b || len(a) != 40 {
-		t.Fatalf("non-deterministic or wrong length digest: %q %q", a, b)
+// TestAtomicLimit pins both sides of the four-line limit: up to it the digest covers
+// all lines, above it only those at 20% and 60%.
+func TestAtomicLimit(t *testing.T) {
+	line := func(i int) string { return "line number " + string(rune('a'+i)) }
+	sum := func(idx ...int) string {
+		h := sha1.New() // #nosec G401 -- the protocol's own hash
+		for _, i := range idx {
+			h.Write([]byte(strings.ReplaceAll(line(i), " ", "")))
+		}
+		return hex.EncodeToString(h.Sum(nil))
+	}
+	msg := "Subject: hi\n\n"
+	for i := 0; i < 4; i++ {
+		msg += line(i) + "\n"
+	}
+	if got := Compute([]byte(msg)); got != sum(0, 1, 2, 3) {
+		t.Errorf("four lines: %s", got)
+	}
+	msg += line(4) + "\n"
+	if got := Compute([]byte(msg)); got != sum(1, 2, 3, 3, 4) {
+		t.Errorf("five lines: %s", got)
 	}
 }

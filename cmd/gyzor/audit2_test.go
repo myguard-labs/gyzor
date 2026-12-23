@@ -6,33 +6,32 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
-	"time"
-
-	"github.com/myguard-labs/gyzor/pyzor"
 )
 
-// deadClient points at a closed loopback UDP port so Check yields a server
-// error (no reply within the short timeout) — exercises the !AllOK path.
-func deadClient() *pyzor.Client {
-	return pyzor.New(pyzor.Config{
-		Servers: []pyzor.Server{{Host: "127.0.0.1", Port: 1}},
-		Timeout: 200 * time.Millisecond,
-	})
-}
-
+// TestServeCheckPartialFailureIsUnknown has one server that answers with a hit and one
+// that is gone or refuses: half an answer is not a verdict.
 func TestServeCheckPartialFailureIsUnknown(t *testing.T) {
-	m := newMetrics()
-	cfg := serveConfig{rCount: 0, wlCount: 0}
-	rec := httptest.NewRecorder()
-	req := httptest.NewRequest("POST", "/check", strings.NewReader(probe))
-	checkHandler(deadClient(), cfg, m)(rec, req)
-	if rec.Code != http.StatusBadGateway {
-		t.Fatalf("code = %d, want 502", rec.Code)
-	}
-	var out checkResponse
-	_ = json.Unmarshal(rec.Body.Bytes(), &out)
-	if out.Action != "unknown" || out.Hit {
-		t.Errorf("want unknown/!hit, got %+v", out)
+	good := startFake(t, okResp(10, 0))
+	refusing := startFake(t, func(req []byte) []byte {
+		return []byte("Code: 403\nDiag: Forbidden\nPV: 2.1\nThread: " + threadOf(req) + "\n")
+	})
+	for name, bad := range map[string]string{"gone": "127.0.0.1:" + deadPort(t), "refusing": refusing} {
+		m := newMetrics()
+		rec := httptest.NewRecorder()
+		checkHandler(clientFor(t, good, bad), serveConfig{}, m)(rec, httptest.NewRequest("POST", "/check", strings.NewReader(probe)))
+		var out checkResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		if rec.Code != http.StatusBadGateway || out.Action != "unknown" || out.Hit || len(out.Servers) != 2 || out.Servers[0].Count != 10 {
+			t.Errorf("%s: %d %+v", name, rec.Code, out)
+		}
+		if (name == "gone") != (out.Servers[1].Err != "") || (name == "refusing") != (out.Servers[1].Code == 403) {
+			t.Errorf("%s: %+v", name, out.Servers[1])
+		}
+		if m.errorTotal != 1 || m.verdict.unknown != 1 {
+			t.Errorf("%s: %d errors and %d unknown verdicts counted, want 1 and 1", name, m.errorTotal, m.verdict.unknown)
+		}
 	}
 }
 

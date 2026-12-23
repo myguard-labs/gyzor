@@ -36,7 +36,7 @@ func TestSignMsgGolden(t *testing.T) {
 // [Op-Spec], Thread, PV, User, Time, Sig) and end with a blank line; the signed
 // text is everything up to but excluding Sig.
 func TestSerializeStructure(t *testing.T) {
-	req := newRequest("report", "abc123", true)
+	req := newRequest("report", "abc123")
 	wire := string(req.serialize(Anonymous, 1700000000, 4242))
 
 	if !strings.HasSuffix(wire, "\n\n") {
@@ -58,7 +58,7 @@ func TestSerializeStructure(t *testing.T) {
 }
 
 func TestCheckRequestNoSpec(t *testing.T) {
-	req := newRequest("check", "abc123", false)
+	req := newRequest("check", "abc123")
 	wire := string(req.serialize(Anonymous, 1, 2000))
 	if strings.Contains(wire, "Op-Spec") {
 		t.Error("check request must not carry Op-Spec")
@@ -67,12 +67,9 @@ func TestCheckRequestNoSpec(t *testing.T) {
 
 func TestParseResponse(t *testing.T) {
 	pkt := []byte("Code: 200\r\nDiag: OK\r\nPV: 2.1\r\nThread: 4242\r\nCount: 7\r\nWL-Count: 2\r\n")
-	r := parseResponse(pkt)
-	if !r.isOK() {
-		t.Errorf("expected OK, code=%d", r.code())
-	}
-	if r.intField("Count") != 7 || r.intField("WL-Count") != 2 {
-		t.Errorf("count=%d wl=%d", r.intField("Count"), r.intField("WL-Count"))
+	r, err := parseResponse(pkt, 4242, opCheck)
+	if err != nil || r != (response{code: 200, diag: "OK", count: 7, wlCount: 2}) {
+		t.Errorf("%+v, %v", r, err)
 	}
 }
 

@@ -1,6 +1,8 @@
 package main
 
 import (
+	"crypto/sha1" // #nosec G505 -- the protocol's own hash
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -90,26 +92,34 @@ func TestCLICredsFromFlagsSignRequest(t *testing.T) {
 		mu.Unlock()
 		return okResp(0, 0)(req)
 	})
-	code, _, errb := runCLI(t, []string{"--servers", addr, "--timeout", "500ms", "--user", "bob", "--key", "deadbeef", "check"}, "body\n")
-	if code != 1 { // count 0 -> not a hit -> exit 1, but the request still went out signed
-		t.Logf("check exit=%d err=%q (verdict, not the assertion)", code, errb)
+	code, _, errb := runCLI(t, []string{"--servers", addr, "--timeout", "500ms", "--user", "bob", "--key", "deadbeef", "check"}, probe)
+	if code != 1 { // count 0 -> not a hit
+		t.Errorf("check exit=%d err=%q", code, errb)
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if !strings.Contains(got, "User: bob") {
+	signed, sig, ok := strings.Cut(strings.TrimSpace(got), "\nSig: ")
+	if !ok || !strings.Contains(signed, "\nUser: bob\n") {
 		t.Fatalf("request not signed with the flag identity: %q", got)
+	}
+	// Sig = SHA1(SHA1(request) ":" time ":" SHA1(user ":" key)), as pyzord checks it.
+	sha := func(s string) string { b := sha1.Sum([]byte(s)); return string(b[:]) } // #nosec G401 -- the protocol's own hash
+	_, when, _ := strings.Cut(signed, "\nTime: ")
+	want := fmt.Sprintf("%x", sha(fmt.Sprintf("%s:%s:%x", sha(signed), when, sha("bob:deadbeef"))))
+	if sig != want {
+		t.Errorf("Sig: %s, want %s", sig, want)
 	}
 }
 
 func TestCLIKeyWithoutUserErrors(t *testing.T) {
-	code, _, errb := runCLI(t, []string{"--servers", "h:1", "--key", "deadbeef", "check"}, "body\n")
+	code, _, errb := runCLI(t, []string{"--servers", "h:1", "--key", "deadbeef", "check"}, probe)
 	if code != 2 || !strings.Contains(errb, "--user") {
 		t.Fatalf("expected usage error: code=%d err=%q", code, errb)
 	}
 }
 
 func TestCLIUserWithoutKeyErrors(t *testing.T) {
-	code, _, errb := runCLI(t, []string{"--servers", "h:1", "--user", "bob", "check"}, "body\n")
+	code, _, errb := runCLI(t, []string{"--servers", "h:1", "--user", "bob", "check"}, probe)
 	if code != 2 || !strings.Contains(errb, "--key") {
 		t.Fatalf("expected usage error: code=%d err=%q", code, errb)
 	}
