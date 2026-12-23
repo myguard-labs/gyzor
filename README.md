@@ -4,263 +4,232 @@
 [![Release](https://github.com/myguard-labs/gyzor/actions/workflows/release.yml/badge.svg)](https://github.com/myguard-labs/gyzor/actions/workflows/release.yml)
 [![Go Reference](https://pkg.go.dev/badge/github.com/myguard-labs/gyzor.svg)](https://pkg.go.dev/github.com/myguard-labs/gyzor)
 
-> A fast, dependency-light **Go [pyzor](https://github.com/SpamExperts/pyzor)
-> client** — `check` / `report` / `revoke` — for streaming pipelines, with zero
-> on-disk message handling.
+gyzor is a [Pyzor](https://github.com/SpamExperts/pyzor) client in Go. Pyzor boils a
+mail down to a SHA-1 digest and asks a public server how many people reported that
+digest as spam.
 
-gyzor speaks the pyzor wire protocol — UDP, the SHA1 message digest, anonymous
-or account-signed requests — **byte-for-byte compatibly with the reference
-client**, so the public `public.pyzor.org` servers accept its requests. The
-digest is the part that has to be exact (a wrong digest fingerprints a different
-message); it is verified against real pyzor 1.1.2 in CI.
+The original client is a Python program, so a mail filter starts an interpreter for
+every message. gyzor is a single binary, or a Go library you call from your own
+program. It uses only the standard library, reads the message from memory and never
+writes it to disk.
 
-Use it two ways:
-
-- **As a Go library** — `import "github.com/myguard-labs/gyzor/pyzor"` and call
-  `Client.Check/Report/Whitelist` in-process. This is how the
-  [gozer](https://github.com/myguard-labs/gozer) backend uses it: linked directly,
-  no subprocess, no socket.
-- **As a CLI** — `gyzor check|report|revoke` (message on stdin, never touches
-  disk), plus a `gyzor serve` HTTP sidecar.
+The digest is the part that has to be exact. One byte off and you are asking about a
+message nobody has ever seen, and the server will tell you so with a friendly zero.
+gyzor produces the same digests as Pyzor 1.1.2, and [CI checks that](#is-the-digest-right).
 
 ## Quick start
 
+```sh
+gyzor check < message.eml && echo spam    # exits 0 if listed, 1 if not
+```
+
 ```go
-// library
 import "github.com/myguard-labs/gyzor/pyzor"
 
-c := pyzor.New(pyzor.Config{Home: "/var/lib/pyzor"}) // drop-in with ~/.pyzor
+c := pyzor.New(pyzor.Config{Home: "/var/lib/pyzor"}) // reads servers and accounts, like pyzor
 res := c.Check(msg)                                   // res.Count, res.Whitelist
-spam := res.Hit(0, 0)                                 // reference-pyzor verdict
+spam := res.Hit(0, 0)                                 // the verdict pyzor itself would give
 _ = c.Report(msg)
 _ = c.Whitelist(msg)
 ```
 
-`pyzor.Open` is `New` with an error for a configuration file it cannot use; with
-`New` every operation fails then. `CheckContext`, `ReportContext`, `WhitelistContext`
-and `PingContext` can be cancelled, and the last three tell what went wrong.
+`pyzor.Open` does the same as `New`, but returns an error if it cannot use a
+configuration file. After `New`, every operation fails instead. `CheckContext`,
+`ReportContext`, `WhitelistContext` and `PingContext` can be cancelled; the last three
+also return what went wrong.
+
+## Install
+
+[Releases](https://github.com/myguard-labs/gyzor/releases) have binaries for Linux,
+FreeBSD and OpenBSD, on amd64 and arm64. A script in the gozer repository fetches the
+latest one and installs it only if it matches the release's `checksums.txt`. Tell it
+the OS, the architecture, where to put the binary, and `gyzor`:
 
 ```sh
-# CLI — exit 0 = listed (spam), 1 = not listed
-gyzor check < message.eml
+curl -fsSLO https://raw.githubusercontent.com/myguard-labs/gozer/main/download.sh
+sh download.sh linux amd64 /usr/local/bin gyzor
 ```
 
-## The DRP family
+No curl? Download the script with `fetch` on FreeBSD or `ftp` on OpenBSD. The script
+itself uses whichever it finds.
 
-Three pure-Go network clients, one orchestrator binary, one Docker deployment —
-each wire-compatible with the original perl/python/C tool:
+The Linux and FreeBSD binaries are static. OpenBSD wants system calls to go through
+its libc, so those link to libc and libpthread from the base system.
 
-| Repo | Role |
-|------|------|
-| [gdcc](https://github.com/myguard-labs/gdcc) | DCC client — library + CLI |
-| [gazor](https://github.com/myguard-labs/gazor) | Razor 2 client — library + CLI |
-| [gyzor](https://github.com/myguard-labs/gyzor) | Pyzor client — library + CLI |
-| [gozer](https://github.com/myguard-labs/gozer) | backend binary — links all three in-process behind one HTTP endpoint |
-| [rspamd-dcc-razor-pyzor](https://github.com/myguard-labs/rspamd-dcc-razor-pyzor) | Docker deployment — gozer image + rspamd plugin + dovecot sieve |
+Or build it: `go build ./cmd/gyzor`.
 
-The three clients share the same `Client` shape, CLI/env conventions and `serve`
-API. Background: [why we rewrote them in Go](https://github.com/myguard-labs/rspamd-dcc-razor-pyzor#the-go-rewrite-gazor-gyzor-gdcc-gozer).
-
-**Why Go?** The classic pyzor client is Python and forks per message — an
-interpreter start on every check inside a mail pipeline. gyzor is one static
-binary: no fork, the message stays in RAM, and the digest is parity-tested
-against real pyzor.
-
-## CLI
+## Commands
 
 ```sh
-gyzor check   < message.eml    # exit 0 = listed (spam), 1 = not listed
+gyzor check   < message.eml    # exits 0 if listed as spam, 1 if not
 gyzor report  < message.eml    # report as spam
-gyzor revoke  < message.eml    # whitelist (revoke a prior report)
-gyzor digest  < message.eml    # print the SHA1 digest (debug)
-gyzor ping                     # server reachability
-gyzor genkey                   # print a fresh "salt,key" (hand the key to the pyzord admin)
-gyzor register --user NAME     # save credentials to the homedir accounts file
-gyzor serve                    # HTTP sidecar: /check /report /revoke /metrics /healthz
+gyzor revoke  < message.eml    # whitelist, for a message that is not spam
+gyzor digest  < message.eml    # print the digest
+gyzor ping                     # does the server answer?
+gyzor genkey                   # print a new "salt,key"
+gyzor register --user NAME     # save an account to the accounts file
+gyzor serve                    # HTTP server
 ```
 
-Every option is settable by flag **or** environment variable (flag > env >
-homedir file > default):
+A message without any text, such as one with only a picture, is not looked up or
+reported: `check` exits with 1 and the others fail. All such messages have the same
+digest, so its count says nothing about yours.
 
-| flag | env | meaning |
-|------|-----|---------|
-| `--homedir` | `GYZOR_HOMEDIR` | pyzor home with `servers`/`accounts` files (default `~/.pyzor`, also honours `PYZOR_HOME`) |
-| `--servers` | `GYZOR_SERVERS` | comma list of `host:port`; bypasses the homedir `servers` file and pyzor discovery |
-| `--timeout` | `GYZOR_TIMEOUT` | total network budget of one operation: name lookup and all servers together (default `5s`) |
-| `--r-count` / `--wl-count` | `GYZOR_R_COUNT` / `GYZOR_WL_COUNT` | report / whitelist thresholds for the check verdict |
-| `--verbose` | `GYZOR_VERBOSE` | per-server logging (errors are logged either way) |
-| `--user` / `--key` / `--salt` | `GYZOR_USER` / `GYZOR_KEY` / `GYZOR_SALT` | account identity used to sign every request. Needs **both** `--user` and `--key`; `--key` may be the combined `salt,key` field. An explicit identity overrides the homedir `accounts` file for all servers. (`--salt` is cosmetic — stored, never sent.) |
-| `--listen` / `--unix` / `--token` | `GYZOR_LISTEN` / `GYZOR_UNIX` / `GYZOR_TOKEN` | `serve` HTTP listen address `host:port` (default loopback `127.0.0.1:8078`), optional Unix socket, shared secret (**required to bind a non-loopback address**) |
-| `--max-concurrent` | `GYZOR_MAX_CONCURRENT` | `serve` max in-flight requests (default: the number of CPUs; over the limit → `503`) |
-| `--log-stdout` | `GYZOR_LOG_STDOUT` | `serve` send info/access logs to stdout; **errors/warnings stay on stderr**. `/report`+`/revoke` access logged always, `/check` under `--verbose`. |
+### Options
 
-With `--servers`/`GYZOR_SERVERS` unset, gyzor falls back to the homedir
-`servers` file and finally the public default; account credentials come from the
-homedir `accounts` file (drop-in with an existing `~/.pyzor` or `/var/lib/pyzor`).
-An explicit but invalid `--servers` value is an error, not a silent fallback to a
-different destination. The same goes for a `servers` or `accounts` file that exists
-but cannot be read, and for a line in `servers` that is no `host:port`; a line in
-`accounts` that makes no sense is skipped with a warning, as in pyzor.
+Every option is a flag or an environment variable. The flag wins, then the
+environment, then the files in the home directory.
 
-A message without any text, such as one with only a picture, is not checked,
-reported or revoked: `check` exits 1, the others fail. All such messages have the
-same digest, so its counts say nothing about one of them.
+| Flag | Variable | Meaning |
+| --- | --- | --- |
+| `--homedir` | `GYZOR_HOMEDIR` | Directory with the `servers` and `accounts` files. Default `~/.pyzor`; `PYZOR_HOME` works too. |
+| `--servers` | `GYZOR_SERVERS` | Comma-separated `host:port` list. Replaces the `servers` file. |
+| `--timeout` | `GYZOR_TIMEOUT` | Time for one operation, DNS and all servers together. Default `5s`. |
+| `--r-count`, `--wl-count` | `GYZOR_R_COUNT`, `GYZOR_WL_COUNT` | A message is listed if its report count is above the first and its whitelist count is not above the second. Both default to 0. |
+| `--user`, `--key`, `--salt` | `GYZOR_USER`, `GYZOR_KEY`, `GYZOR_SALT` | Account to sign requests with, see [Accounts](#accounts). |
+| `--verbose` | `GYZOR_VERBOSE` | Log what each server says. Errors are always logged. |
+| `--listen` | `GYZOR_LISTEN` | `serve`: address, default `127.0.0.1:8078`. |
+| `--unix` | `GYZOR_UNIX` | `serve`: Unix socket. |
+| `--token` | `GYZOR_TOKEN` | `serve`: shared secret. Required for any address other than loopback. |
+| `--max-concurrent` | `GYZOR_MAX_CONCURRENT` | `serve`: requests handled at once. Default the number of CPUs. |
+| `--log-stdout` | `GYZOR_LOG_STDOUT` | `serve`: send informational lines to stdout. Errors and warnings stay on stderr. |
 
-### Credentials
+Without `--servers`, gyzor uses the `servers` file, and without that file the public
+server. An existing `~/.pyzor` or `/var/lib/pyzor` works as it is.
 
-Most public servers accept the implicit `anonymous` account, so no setup is
-needed. For an authenticated account, supply the identity three ways (precedence
-order):
+A `--servers` value gyzor cannot read is an error. So is a `servers` or `accounts`
+file that exists but cannot be read, or a line in `servers` that is not `host:port`.
+It does not quietly send your digests somewhere else. A bad line in `accounts` is
+skipped with a warning, as Pyzor does.
 
-1. **Flags / env** — `--user`+`--key` (`GYZOR_USER`/`GYZOR_KEY`). Good for a
-   one-off or a container env; applies to every server and overrides the file.
-   `GYZOR_KEY` is not used for a `--user` other than `GYZOR_USER`.
-2. **`gyzor register`** — saves the identity to `$homedir/accounts` (dir `0700`,
-   file `0600`) for every configured server, so later runs sign automatically.
-   Idempotent: re-registering a server replaces its entry. The file separates its
-   fields by `:`, so register a server with an IPv6 address by its host name.
-3. **The `accounts` file** itself (`host : port : username : salt,key`), drop-in
-   with reference pyzor.
+### Accounts
+
+The public server accepts anonymous requests, so most people can skip this. If a
+server operator wants to know who you are, there are three ways to say so. The first
+one found is used:
+
+1. `--user` with `--key`, or `GYZOR_USER` with `GYZOR_KEY`. This account is used for
+   every server. The key may be the combined `salt,key`. The salt is only stored,
+   never sent. `GYZOR_KEY` is ignored if `--user` names someone other than
+   `GYZOR_USER`.
+2. The `accounts` file in the home directory, with lines like
+   `host : port : username : salt,key`. `gyzor register` writes it for you, readable
+   only by you.
+3. Anonymous.
+
+Make a key and save it in one go:
 
 ```sh
-# 1. generate a key (random by default; set GYZOR_PASSPHRASE to derive one):
-gyzor genkey
-# salt,key:
-# 3f2a…,9c81…              # give the username + key to the pyzord admin
-
-# 2. or do both at once — generate AND persist for the configured servers.
-#    register saves to the accounts file AND prints the identity as env lines:
 gyzor --servers public.pyzor.org:24441 --user alice register
 # register: saved account "alice" for 1 server(s) to /home/you/.pyzor/accounts
 # register: environment variables for this identity (use instead of the file):
 # GYZOR_USER=alice
-# GYZOR_SALT=edb6…
-# GYZOR_KEY=e0f5…
-# register: give this username and key to the pyzord administrator: …
-
-# 3. persist a key the admin already issued you:
-gyzor --user alice --key <salt>,<key> register
-
-# the env lines are bare KEY=value, so they pipe straight into an env file:
-gyzor --servers public.pyzor.org:24441 --user alice register | grep '^GYZOR_' > gyzor.env
+# GYZOR_SALT=edb6...
+# GYZOR_KEY=e0f5...
+# register: give this username and key to the pyzord administrator: ...
 ```
 
-`genkey` mirrors reference `pyzor genkey` (`key = SHA1(SHA1(salt)+passphrase)`,
-random salt) and only prints — the salt stays client-side; only the username and
-key go to the server administrator. `gyzor register` is the "save it for me"
-version.
+The last line matters: until the operator has your name and key, the account does
+nothing.
 
-### serve mode
+If the operator already sent you a key, add `--key <salt>,<key>`. Registering a server
+again replaces its line. The file separates fields with `:`, so give a server with an
+IPv6 address by name. To get environment variables only, add
+`| grep '^GYZOR_' > gyzor.env`.
 
-`gyzor serve` runs a plain **HTTP/1.1** server. **Safe by default:** it binds
-loopback (`127.0.0.1:8078`) and bounds in-flight requests (`--max-concurrent`,
-`503` over the limit). Requests sent by a web page (with an `Origin` header) are
-refused. Exposing it on another address requires a
-`--token` — it refuses a non-loopback bind without one. Set `--listen host:port`
-/ `GYZOR_LISTEN` (and/or a Unix socket via `--unix`):
+`gyzor genkey` prints a key and saves nothing. The key is random unless you set
+`GYZOR_PASSPHRASE`, and it is computed the way `pyzor genkey` does it.
 
-- `POST /check` → `{"action":"reject|accept|unknown","hit":bool,"count":N,"whitelist":N,"servers":[...]}`
-  (`reject` = listed spam, `accept` = clean; **`unknown` + HTTP 502** when a
-  queried server failed — incomplete evidence is not reported as clean; the
-  per-server breakdown is included for debugging)
-- `POST /report` → `{"reported":true}`
-- `POST /revoke` → `{"revoked":true}`
-  (both `false` + **502** when a server failed, `false` + **422** when the message has
-  no text to report)
-- `GET /metrics` → Prometheus exposition (request/verdict counters, latency histogram)
-- `GET /healthz`
-
-POST the raw RFC-822 message as the body (`--data-binary` keeps the bytes intact —
-the digest is computed over them):
+## HTTP server
 
 ```sh
-gyzor serve --listen :8078 --token s3cret &
+gyzor serve --token s3cret &
 
-# query — JSON verdict (drop the header if no --token was set)
-curl -s --data-binary @message.eml \
-  -H 'X-GYZOR-Token: s3cret' http://127.0.0.1:8078/check
-# {"action":"accept","hit":false,"count":0,"whitelist":0,"servers":[…]}
-
-# report as spam / revoke (whitelist) — Bearer works too
-curl -s --data-binary @spam.eml -H 'Authorization: Bearer s3cret' http://127.0.0.1:8078/report
-curl -s --data-binary @ham.eml  -H 'Authorization: Bearer s3cret' http://127.0.0.1:8078/revoke
-curl -s http://127.0.0.1:8078/metrics      # no auth
+curl -s --data-binary @message.eml -H 'X-GYZOR-Token: s3cret' http://127.0.0.1:8078/check
+# {"action":"accept","hit":false,"count":0,"whitelist":0,"servers":[...]}
 ```
 
-An optional `--token`/`GYZOR_TOKEN` requires a `Bearer` or `X-GYZOR-Token` header
-on `/check`, `/report` and `/revoke`. Default bind is loopback `127.0.0.1:8078`
-(gozer is `8077`, `gazor serve` `8079`, `gdcc serve` `8080`). Messages over
-16 MiB are rejected (`413`), not silently truncated.
+Use `--data-binary`. Plain `-d` strips the newlines, and then you get the digest of a
+different message.
 
-## Correctness
+| Request | Answer |
+| --- | --- |
+| `POST /check` | `action` is `reject` (listed), `accept` (not listed) or `unknown`. `servers` has the answer of each server. |
+| `POST /report` | `{"reported":true}` |
+| `POST /revoke` | `{"revoked":true}` |
+| `GET /metrics` | Prometheus metrics, no token |
+| `GET /healthz` | health check, no token |
 
-The digest is the make-or-break: a wrong digest means the server sees a different
-signature and the check/report is useless. The `pyzor` package is a port of pyzor's
-`digest.py` together with the parts of Python that decide what it reads: the `email`
-and `html.parser` modules and the character sets. Broken mail is read the way Python
-reads it.
+| Status | Meaning |
+| --- | --- |
+| `401` | wrong or missing token |
+| `403` | the request has an `Origin` header, so it comes from a web page |
+| `413` | message over 16 MiB |
+| `422` | nothing to report: the message has no text |
+| `502` | a server failed; a check then says `unknown`, not `accept` |
+| `503` | too many requests at once |
 
-- **Digests:** a parity test compares 272 mails with real pyzor 1.1.2: MIME
-  structure, transfer encodings, HTML, character sets, and many kinds of broken mail.
-  CI makes the reference again and fails when it differs.
-- **Protocol:** requests and answers are compared with those of the real client and
-  the real `pyzord`, and CI runs gyzor against a real `pyzord`: ping, check, report,
-  whitelist, with and without an account, and with a wrong key.
+The token goes in `X-GYZOR-Token` or `Authorization: Bearer`. On loopback you can do
+without one. On any other address gyzor refuses to start, because anyone who can reach
+`/report` can report your newsletter as spam.
 
-The reference is pyzor on **CPython 3.14.11**. Other Python versions read some broken
-mails differently, so pyzor itself then has another digest: up to 3.12, for example,
-base64 stops at padding in the middle of the text. Parts nested more than 100 deep
-are taken as text; Python gives up on such a mail.
+`/report` and `/revoke` are always logged, `/check` only with `--verbose`.
 
-The multi-server check verdict matches reference pyzor exactly: a hit requires
-every server to answer, at least one report count above the threshold, and no
-whitelist count above it — counts are never summed across servers. Responses are
-validated (required fields, matching thread id, numeric counts) before they are
-trusted, and a packet that does not answer the request is skipped.
+To look a message up in DCC and Razor as well, use
+[gozer](https://github.com/myguard-labs/gozer) instead of three separate servers.
 
-## Prebuilt binaries
+## Is the digest right?
 
-[Releases](https://github.com/myguard-labs/gyzor/releases) carry cgo-free binaries
-for Linux, FreeBSD and OpenBSD, each for amd64 and arm64. The Linux and FreeBSD
-ones are static. OpenBSD requires programs to go through its libc, so those link
-to the base system's libc and libpthread and need nothing else. The `download.sh`
-script in the gozer repository fetches the latest one and installs it only if
-its checksum matches the release's `checksums.txt`. Give it the OS, the
-architecture, the destination directory and `gyzor`:
+The `pyzor` package is a port of Pyzor's `digest.py`, and of the parts of Python that
+decide what `digest.py` gets to see: the `email` and `html.parser` modules and the
+character sets. Spam is often broken on purpose, so broken mail has to be misread in
+exactly the same way.
+
+- **Digests.** A test compares 272 mails with Pyzor 1.1.2: MIME structure, transfer
+  encodings, HTML, character sets and many kinds of damage. CI generates the
+  reference again on every run and fails if it differs.
+- **Protocol.** CI runs gyzor against a real `pyzord`: ping, check, report and
+  whitelist, with an account, without one, and with a wrong key.
+
+Pyzor's digest depends on the Python underneath it. gyzor follows **CPython 3.14.11**.
+Other versions read some broken mails differently: up to 3.12, for example, base64
+stops at padding in the middle of the text. Two Pyzor clients on different Python
+versions can disagree about such a mail, and then so can gyzor and yours.
+
+One deliberate difference: parts nested more than 100 deep are read as text, where
+Python gives up on the mail.
+
+With several servers the verdict follows Pyzor too. It is a hit if every server
+answers, at least one report count is above the threshold and no whitelist count is.
+Counts are never added up. An answer that is incomplete or belongs to another request
+is not trusted.
+
+## Tests
 
 ```sh
-curl -fsSLO https://raw.githubusercontent.com/myguard-labs/gozer/main/download.sh
-sh download.sh freebsd amd64 /usr/local/bin gyzor
-```
+go test ./...
+go test -fuzz=FuzzCompute ./pyzor
 
-Without curl, download the script with `fetch` on FreeBSD or `ftp` on OpenBSD;
-the script itself uses whichever is there.
-
-## Build / test
-
-```sh
-go build ./cmd/gyzor
-go test ./...                       # incl. the pyzor 1.1.2 digest parity gate + wire tests
-
-# make the reference again, and test against a real pyzord (Python 3.14.11)
+# generate the reference again and test against a real pyzord (Python 3.14.11)
 pip install --no-deps pyzor==1.1.2
 python3 pyzor/testdata/gen_expected.py
 python3 pyzor/testdata/pyzor_ref.py record
 GYZOR_TEST_PYTHON=python3 go test -run TestLivePyzord -v ./pyzor
-
-go test -fuzz=FuzzCompute ./pyzor   # MIME/normalizer fuzzing
 ```
 
-## See also
+## The family
 
-- The rest of the family is in the table above.
-- [The Go rewrite: gazor, gyzor, gdcc, gozer](https://github.com/myguard-labs/rspamd-dcc-razor-pyzor#the-go-rewrite-gazor-gyzor-gdcc-gozer) — why the perl/python/C clients were rewritten in Go
-- Blog article: <https://deb.myguard.nl/2026/06/rspamd-dcc-razor-pyzor-docker-backend/>
-- Docker Hub: <https://hub.docker.com/r/eilandert/rspamd-dcc-razor-pyzor>
+| Repository | What it is |
+| --- | --- |
+| [gdcc](https://github.com/myguard-labs/gdcc) | DCC client, library and command |
+| [gazor](https://github.com/myguard-labs/gazor) | Razor client, library and command |
+| [gyzor](https://github.com/myguard-labs/gyzor) | Pyzor client, library and command |
+| [gozer](https://github.com/myguard-labs/gozer) | HTTP server with all three built in |
+| [rspamd-dcc-razor-pyzor](https://github.com/myguard-labs/rspamd-dcc-razor-pyzor) | Docker image, and plugins for rspamd, SpamAssassin and Dovecot |
+
+The article [Rspamd DCC, Razor and Pyzor in one Go backend](https://deb.myguard.nl/articles/rspamd-dcc-razor-pyzor/)
+shows how they fit together.
 
 ## License
 
-**GPLv3** — see [LICENSE](LICENSE). gyzor is a Go port of the pyzor client
-(itself GPL); as a derivative work it is released under the GPL. The digest and
-signing algorithms are verified for byte-for-byte parity against the reference
-pyzor client in CI.
+GPLv3, see [LICENSE](LICENSE). gyzor is a port of Pyzor, which is GPL software itself.
